@@ -1,0 +1,9 @@
+# No external dependencies required
+# Uses only Python standard library modules:
+# - argparse
+# - json
+# - os
+# - signal
+# - subprocess
+# - sys
+# - pathlib

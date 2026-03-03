@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""
+Port Forward Helper - Manage SSH local port forwards
+"""
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+CONFIG_DIR = Path.home() / ".port-forward-helper"
+CONFIG_FILE = CONFIG_DIR / "forwards.json"
+PID_DIR = CONFIG_DIR / "pids"
+
+
+def ensure_config_dir():
+    """Create config directories if they don't exist."""
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    PID_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def load_forwards():
+    """Load existing forwards from config file."""
+    if not CONFIG_FILE.exists():
+        return {}
+    with open(CONFIG_FILE, "r") as f:
+        return json.load(f)
+
+
+def save_forwards(forwards):
+    """Save forwards to config file."""
+    ensure_config_dir()
+    with open(CONFIG_FILE, "w") as f:
+        json.dump(forwards, f, indent=2)
+
+
+def is_port_available(port):
+    """Check if a local port is available."""
+    try:
+        result = subprocess.run(
+            ["ss", "-tln", f"( sport = :{port} )"],
+            capture_output=True,
+            text=True,
+            timeout=5
+        )
+        return result.returncode != 0 or not result.stdout.strip()
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        try:
+            result = subprocess.run(
+                ["lsof", "-i", f":{port}"],
+                capture_output=True,
+                text=True,
+                timeout=5
+            )
+            return result.returncode != 0
+        except (subprocess.TimeoutExpired, FileNotFoundError):
+            return True
+
+
+def start_forward(name, local_port, remote_host, remote_port, ssh_user=None, ssh_opts=""):
+    """Start a new port forward."""
+    ensure_config_dir()
+    forwards = load_forwards()
+
+    if name in forwards:
+        print(f"Error: Forward '{name}' already exists")
+        return False
+
+    if not is_port_available(local_port):
+        print(f"Error: Local port {local_port} is already in use")
+        return False
+
+    remote = f"{remote_host}:{remote_port}"
+    if ssh_user:
+        remote = f"{ssh_user}@{remote_host}"
+
+    ssh_command = f"ssh {ssh_opts} -N -L {local_port}:{remote_host}:{remote_port} {remote}"
+
+    try:
+        process = subprocess.Popen(
+            ssh_command.split(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True
+        )
+        pid = process.pid
+
+        import time
+        time.sleep(0.5)
+
+        if process.poll() is not None:
+            print(f"Error: Failed to start SSH tunnel (exit code: {process.returncode})")
+            return False
+
+        forwards[name] = {
+            "local_port": local_port,
+            "remote_host": remote_host,
+            "remote_port": remote_port,
+            "ssh_user": ssh_user,
+            "ssh_opts": ssh_opts,
+            "pid": pid,
+            "status": "running"
+        }
+        save_forwards(forwards)
+
+        pid_file = PID_DIR / f"{name}.pid"
+        with open(pid_file, "w") as f:
+            f.write(str(pid))
+
+        print(f"Started forward '{name}': localhost:{local_port} -> {remote}")
+        return True
+
+    except Exception as e:
+        print(f"Error starting forward: {e}")
+        return False
+
+
+def stop_forward(name):
+    """Stop an existing port forward."""
+    forwards = load_forwards()
+
+    if name not in forwards:
+        print(f"Error: Forward '{name}' not found")
+        return False
+
+    forward = forwards[name]
+    pid = forward.get("pid")
+
+    if pid:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            print(f"Warning: Cannot kill process {pid} (permission denied)")
+
+    pid_file = PID_DIR / f"{name}.pid"
+    if pid_file.exists():
+        pid_file.unlink()
+
+    del forwards[name]
+    save_forwards(forwards)
+
+    print(f"Stopped forward '{name}'")
+    return True
+
+
+def list_forwards():
+    """List all configured forwards."""
+    forwards = load_forwards()
+
+    if not forwards:
+        print("No forwards configured")
+        return
+
+    print(f"\n{'Name':<15} {'Local':<12} {'Remote':<25} {'Status':<10}")
+    print("-" * 62)
+
+    for name, config in forwards.items():
+        local = f"localhost:{config['local_port']}"
+        remote = f"{config['remote_host']}:{config['remote_port']}"
+        status = check_forward_status(name, config)
+        print(f"{name:<15} {local:<12} {remote:<25} {status:<10}")
+
+    print()
+
+
+def check_forward_status(name, config):
+    """Check if a forward is actually running."""
+    pid = config.get("pid")
+    if not pid:
+        return "unknown"
+
+    try:
+        os.kill(pid, 0)
+        return "running"
+    except ProcessLookupError:
+        forwards = load_forwards()
+        if name in forwards:
+            forwards[name]["status"] = "stopped"
+            save_forwards(forwards)
+        return "stopped"
+    except PermissionError:
+        return "running"
+
+
+def restart_forward(name):
+    """Restart an existing forward."""
+    forwards = load_forwards()
+
+    if name not in forwards:
+        print(f"Error: Forward '{name}' not found")
+        return False
+
+    config = forwards[name]
+    stop_forward(name)
+
+    import time
+    time.sleep(0.3)
+
+    return start_forward(
+        name,
+        config["local_port"],
+        config["remote_host"],
+        config["remote_port"],
+        config.get("ssh_user"),
+        config.get("ssh_opts", "")
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Manage SSH local port forwards",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  %(prog)s add db 5432 db.example.com 5432 -u admin
+  %(prog)s start db
+  %(prog)s list
+  %(prog)s stop db
+  %(prog)s restart db
+        """
+    )
+
+    subparsers = parser.add_subparsers(dest="command", help="Available commands")
+
+    add_parser = subparsers.add_parser("add", help="Add a new port forward")
+    add_parser.add_argument("name", help="Name for this forward")
+    add_parser.add_argument("local_port", type=int, help="Local port number")
+    add_parser.add_argument("remote_host", help="Remote host to connect to")
+    add_parser.add_argument("remote_port", type=int, help="Remote port number")
+    add_parser.add_argument("-u", "--user", help="SSH username")
+    add_parser.add_argument("-o", "--ssh-opts", default="", help="Additional SSH options")
+
+    subparsers.add_parser("start", help="Start a forward (alias for add)")
+    subparsers.add_parser("stop", help="Stop a forward").add_argument("name")
+    subparsers.add_parser("list", help="List all forwards")
+    subparsers.add_parser("restart", help="Restart a forward").add_argument("name")
+
+    remove_parser = subparsers.add_parser("remove", help="Remove a forward config")
+    remove_parser.add_argument("name")
+
+    args = parser.parse_args()
+
+    if not args.command:
+        parser.print_help()
+        sys.exit(1)
+
+    if args.command in ("add", "start"):
+        if hasattr(args, "name") and hasattr(args, "local_port"):
+            start_forward(
+                args.name,
+                args.local_port,
+                args.remote_host,
+                args.remote_port,
+                args.user,
+                args.ssh_opts
+            )
+        else:
+            print("Usage: port-forward-helper add <name> <local_port> <remote_host> <remote_port> [-u user]")
+            sys.exit(1)
+
+    elif args.command == "stop":
+        stop_forward(args.name)
+
+    elif args.command == "list":
+        list_forwards()
+
+    elif args.command == "restart":
+        restart_forward(args.name)
+
+    elif args.command == "remove":
+        forwards = load_forwards()
+        if args.name in forwards:
+            stop_forward(args.name)
+            print(f"Removed forward '{args.name}'")
+        else:
+            print(f"Error: Forward '{args.name}' not found")
+            sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
