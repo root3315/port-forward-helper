@@ -15,6 +15,10 @@ CONFIG_DIR = Path.home() / ".port-forward-helper"
 CONFIG_FILE = CONFIG_DIR / "forwards.json"
 PID_DIR = CONFIG_DIR / "pids"
 
+MIN_PORT = 1
+MAX_PORT = 65535
+PRIVILEGED_PORT_MAX = 1023
+
 
 def ensure_config_dir():
     """Create config directories if they don't exist."""
@@ -35,6 +39,28 @@ def save_forwards(forwards):
     ensure_config_dir()
     with open(CONFIG_FILE, "w") as f:
         json.dump(forwards, f, indent=2)
+
+
+def validate_port(port, port_name="Port"):
+    """Validate that a port number is within valid range.
+    
+    Args:
+        port: The port number to validate
+        port_name: Name of the port for error messages (e.g., 'Local port', 'Remote port')
+    
+    Returns:
+        tuple: (is_valid, error_message or None)
+    """
+    if port < MIN_PORT:
+        return False, f"{port_name} {port} is invalid: must be at least {MIN_PORT}"
+    
+    if port > MAX_PORT:
+        return False, f"{port_name} {port} is invalid: must be at most {MAX_PORT}"
+    
+    if port <= PRIVILEGED_PORT_MAX:
+        return False, f"{port_name} {port} is a privileged port (1-1023): requires root privileges"
+    
+    return True, None
 
 
 def is_port_available(port):
@@ -67,6 +93,16 @@ def start_forward(name, local_port, remote_host, remote_port, ssh_user=None, ssh
 
     if name in forwards:
         print(f"Error: Forward '{name}' already exists")
+        return False
+
+    valid, error = validate_port(local_port, "Local port")
+    if not valid:
+        print(f"Error: {error}")
+        return False
+
+    valid, error = validate_port(remote_port, "Remote port")
+    if not valid:
+        print(f"Error: {error}")
         return False
 
     if not is_port_available(local_port):
@@ -211,6 +247,22 @@ def restart_forward(name):
     )
 
 
+class PortRangeAction(argparse.Action):
+    """Custom argparse action to validate port ranges."""
+    
+    def __call__(self, parser, namespace, values, option_string=None):
+        try:
+            port = int(values)
+        except ValueError:
+            raise argparse.ArgumentError(self, f"Invalid port value: {values}")
+        
+        valid, error = validate_port(port, "Port")
+        if not valid:
+            raise argparse.ArgumentError(self, error)
+        
+        setattr(namespace, self.dest, port)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Manage SSH local port forwards",
@@ -229,9 +281,11 @@ Examples:
 
     add_parser = subparsers.add_parser("add", help="Add a new port forward")
     add_parser.add_argument("name", help="Name for this forward")
-    add_parser.add_argument("local_port", type=int, help="Local port number")
+    add_parser.add_argument("local_port", type=int, action=PortRangeAction,
+                           help="Local port number (1024-65535)")
     add_parser.add_argument("remote_host", help="Remote host to connect to")
-    add_parser.add_argument("remote_port", type=int, help="Remote port number")
+    add_parser.add_argument("remote_port", type=int, action=PortRangeAction,
+                           help="Remote port number (1024-65535)")
     add_parser.add_argument("-u", "--user", help="SSH username")
     add_parser.add_argument("-o", "--ssh-opts", default="", help="Additional SSH options")
 
