@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import select
+import shlex
 import signal
 import subprocess
 import sys
@@ -171,7 +172,7 @@ def start_forward(name, local_port, remote_host, remote_port, ssh_user=None, ssh
 
     try:
         process = subprocess.Popen(
-            ssh_command.split(),
+            shlex.split(ssh_command),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True
